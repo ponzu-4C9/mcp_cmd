@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <sddl.h>
 
 #ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
 #ifndef ProcThreadAttributeValue
@@ -95,9 +96,60 @@ std::wstring get_env_wide(const wchar_t* name) {
     return value;
 }
 
+// The bridge pipe must be reachable by the MCP server even when that
+// server is launched by a different Windows account (e.g. Codex runs it
+// inside a sandbox as "CodexSandboxOffline" while the human terminal runs
+// as the logged-in user) or at a lower integrity level. A NULL security
+// descriptor only grants the creating account, so we build an explicit one:
+//   D:(A;;GA;;;WD)  -> DACL: allow GENERIC_ALL to Everyone
+//   S:(ML;;;;;LW)   -> SACL: Low mandatory integrity label, no up-policy,
+//                      so a sandboxed/low-IL client can still open it.
+// This is a localhost-only human+AI terminal bridge, so granting local
+// callers access is the intended behaviour.
+class PipeSecurity {
+public:
+    bool init() {
+        const wchar_t* sddl = L"D:(A;;GA;;;WD)S:(ML;;;;;LW)";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl, SDDL_REVISION_1, &descriptor_, nullptr)) {
+            return false;
+        }
+        attributes_.nLength = sizeof(attributes_);
+        attributes_.lpSecurityDescriptor = descriptor_;
+        attributes_.bInheritHandle = FALSE;
+        ready_ = true;
+        return true;
+    }
+
+    ~PipeSecurity() {
+        if (descriptor_) {
+            LocalFree(descriptor_);
+        }
+    }
+
+    SECURITY_ATTRIBUTES* get() { return ready_ ? &attributes_ : nullptr; }
+
+private:
+    SECURITY_ATTRIBUTES attributes_{};
+    PSECURITY_DESCRIPTOR descriptor_ = nullptr;
+    bool ready_ = false;
+};
+
 std::string trim_right(std::string value) {
     while (!value.empty() && (value.back() == ' ' || value.back() == '\0')) {
         value.pop_back();
+    }
+    return value;
+}
+
+// PowerShell with UTF-8 output emits a leading BOM (EF BB BF) that the screen
+// model stores as literal bytes and renders as a stray "" glyph. Strip every
+// occurrence so AI clients get clean text and smaller payloads.
+std::string strip_bom(std::string value) {
+    const std::string bom = "\xEF\xBB\xBF";
+    size_t pos = 0;
+    while ((pos = value.find(bom, pos)) != std::string::npos) {
+        value.erase(pos, bom.size());
     }
     return value;
 }
@@ -142,14 +194,22 @@ public:
     }
 
     std::string screen_text() const {
-        std::ostringstream out;
+        // Drop trailing blank rows so a mostly-empty 30-row screen does not
+        // turn into a wall of newlines in every AI response.
+        int last = -1;
         for (int i = 0; i < rows_; ++i) {
+            if (!trim_right(lines_[static_cast<size_t>(i)]).empty()) {
+                last = i;
+            }
+        }
+        std::ostringstream out;
+        for (int i = 0; i <= last; ++i) {
             out << trim_right(lines_[static_cast<size_t>(i)]);
-            if (i + 1 < rows_) {
+            if (i < last) {
                 out << '\n';
             }
         }
-        return out.str();
+        return strip_bom(out.str());
     }
 
     std::string scrollback_text(size_t max_chars) const {
@@ -159,6 +219,7 @@ public:
             combined += '\n';
         }
         combined += plain_tail_;
+        combined = strip_bom(std::move(combined));
         if (combined.size() > max_chars) {
             return combined.substr(combined.size() - max_chars);
         }
@@ -388,9 +449,11 @@ public:
         CloseHandle(pty_output_write_);
         pty_output_write_ = nullptr;
 
+        update_title();
         output_thread_ = std::thread([this] { output_loop(); });
         input_thread_ = std::thread([this] { input_loop(); });
         pipe_thread_ = std::thread([this] { pipe_server_loop(); });
+        title_thread_ = std::thread([this] { title_loop(); });
     }
 
     int wait() {
@@ -428,7 +491,7 @@ private:
         }
 
         if (GetConsoleMode(stdin_, &original_input_mode_)) {
-            DWORD in_mode = ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            DWORD in_mode = ENABLE_EXTENDED_FLAGS | ENABLE_WINDOW_INPUT;
             SetConsoleMode(stdin_, in_mode);
             raw_input_enabled_ = true;
         }
@@ -509,8 +572,15 @@ private:
             }
             state_cv_.notify_all();
             if (stdout_is_console_) {
-                DWORD written = 0;
-                WriteFile(stdout_, buffer, read, &written, nullptr);
+                // Strip OSC sequences (incl. PowerShell's "set window title")
+                // from the console passthrough so our status title stays
+                // authoritative. CSI/colors are untouched.
+                std::string filtered = filter_console_osc(buffer, read);
+                if (!filtered.empty()) {
+                    DWORD written = 0;
+                    WriteFile(stdout_, filtered.data(),
+                              static_cast<DWORD>(filtered.size()), &written, nullptr);
+                }
             }
         }
         stopping_ = true;
@@ -630,14 +700,27 @@ private:
     }
 
     void pipe_server_loop() {
+        PipeSecurity security;
+        if (!security.init()) {
+            std::cerr << "my_cmd_terminal: failed to build pipe security descriptor (error "
+                      << GetLastError() << "), falling back to default ACL\n";
+        }
+        bool logged_create_failure = false;
         while (!stopping_) {
             HANDLE pipe = CreateNamedPipeW(pipe_name_.c_str(), PIPE_ACCESS_DUPLEX,
                                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                           PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0, nullptr);
+                                           PIPE_UNLIMITED_INSTANCES, 65536, 65536, 0,
+                                           security.get());
             if (pipe == INVALID_HANDLE_VALUE) {
+                if (!logged_create_failure) {
+                    std::cerr << "my_cmd_terminal: CreateNamedPipeW failed (error "
+                              << GetLastError() << ") for pipe\n";
+                    logged_create_failure = true;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
             }
+            logged_create_failure = false;
             BOOL connected = ConnectNamedPipe(pipe, nullptr)
                 ? TRUE
                 : (GetLastError() == ERROR_PIPE_CONNECTED);
@@ -650,6 +733,8 @@ private:
     }
 
     void handle_pipe_client(HANDLE pipe) {
+        ++active_clients_;
+        wake_title();
         std::string pending;
         char buffer[4096];
         while (!stopping_) {
@@ -675,9 +760,14 @@ private:
         FlushFileBuffers(pipe);
         DisconnectNamedPipe(pipe);
         CloseHandle(pipe);
+        --active_clients_;
+        wake_title();
     }
 
     std::string handle_request_line(const std::string& line) {
+        ++total_requests_;
+        last_request_ms_ = now_ms();
+        wake_title();
         Json id;
         try {
             Json req = mini_json::parse(line);
@@ -710,11 +800,17 @@ private:
             });
         }
         if (method == "read_scrollback") {
-            int max_chars = params.at("max_chars").as_int(12000);
+            int max_chars = params.at("max_chars").as_int(4000);
             std::lock_guard<std::mutex> lock(state_mutex_);
             return mini_json::object({
                 {"scrollback", screen_.scrollback_text(static_cast<size_t>(std::max(1, max_chars)))},
             });
+        }
+        if (method == "run_command") {
+            ensure_ai_unlocked();
+            std::string command = params.at("command").as_string_or("");
+            int timeout_ms = params.at("timeout_ms").as_int(30000);
+            return run_command(command, timeout_ms);
         }
         if (method == "send_text") {
             ensure_ai_unlocked();
@@ -772,6 +868,177 @@ private:
         });
     }
 
+    // Runs one command and returns only its output + exit code in a single
+    // round trip. The BEGIN/DONE markers are emitted via string concatenation
+    // ("__MYCMD" + "_BEGIN__") so the echoed input line never contains the
+    // contiguous marker -- only PowerShell's actual output does. We anchor on
+    // the most recent BEGIN (rfind), so it is robust to scrollback rotation
+    // and to the input echo.
+    Json run_command(const std::string& command, int timeout_ms) {
+        // A unique per-call id so this invocation only matches its own
+        // markers (a previous run's markers are still in the scrollback).
+        unsigned long long id = ++run_seq_;
+        std::string tag = std::to_string(id);
+        const std::string begin_marker = "__MCB" + tag + "__";
+        const std::string done_marker = "__MCD" + tag + "__";
+        const size_t kAll = static_cast<size_t>(-1);
+
+        // Markers are split with "+" so the echoed input line never contains
+        // the contiguous marker -- only PowerShell's real output does.
+        std::string line =
+            "Write-Output (\"__MCB" + tag + "\" + \"__\"); " + command +
+            "; Write-Output (\"__MCD" + tag + "\" + \"__$LASTEXITCODE\" + \"__\")\r";
+        send_bytes(line);
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        bool found = false;
+        std::string output;
+        int exit_code = -1;
+        while (!stopping_) {
+            std::string full = screen_.scrollback_text(kAll);
+            size_t bpos = full.rfind(begin_marker);
+            if (bpos != std::string::npos) {
+                size_t line_end = full.find('\n', bpos + begin_marker.size());
+                size_t content_start =
+                    line_end == std::string::npos ? full.size() : line_end + 1;
+                size_t dpos = full.find(done_marker, content_start);
+                if (dpos != std::string::npos) {
+                    output = full.substr(content_start, dpos - content_start);
+                    while (!output.empty() &&
+                           (output.back() == '\n' || output.back() == '\r' ||
+                            output.back() == ' ')) {
+                        output.pop_back();
+                    }
+                    std::string digits;
+                    for (size_t i = dpos + done_marker.size();
+                         i < full.size() && full[i] >= '0' && full[i] <= '9'; ++i) {
+                        digits.push_back(full[i]);
+                    }
+                    exit_code = digits.empty() ? -1 : std::atoi(digits.c_str());
+                    found = true;
+                    break;
+                }
+            }
+            if (state_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                // Best-effort partial capture on timeout.
+                if (bpos != std::string::npos) {
+                    size_t line_end = full.find('\n', bpos + begin_marker.size());
+                    size_t content_start =
+                        line_end == std::string::npos ? full.size() : line_end + 1;
+                    output = full.substr(content_start);
+                    if (output.size() > 4000) {
+                        output = output.substr(output.size() - 4000);
+                    }
+                }
+                break;
+            }
+        }
+        return mini_json::object({
+            {"found", found},
+            {"exit_code", exit_code},
+            {"output", output},
+        });
+    }
+
+    static long long now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    // Removes OSC sequences (ESC ] ... BEL | ESC \) from the console
+    // passthrough. Everything else, including CSI colour/cursor sequences,
+    // passes through unchanged. State persists across reads so sequences
+    // split over buffer boundaries are still handled.
+    std::string filter_console_osc(const char* data, size_t n) {
+        std::string out;
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            unsigned char b = static_cast<unsigned char>(data[i]);
+            switch (osc_state_) {
+            case OscState::Pass:
+                if (b == 0x1b) {
+                    osc_state_ = OscState::Esc;
+                } else {
+                    out.push_back(static_cast<char>(b));
+                }
+                break;
+            case OscState::Esc:
+                if (b == ']') {
+                    osc_state_ = OscState::Osc;
+                } else if (b == 0x1b) {
+                    out.push_back(0x1b);
+                } else {
+                    out.push_back(0x1b);
+                    out.push_back(static_cast<char>(b));
+                    osc_state_ = OscState::Pass;
+                }
+                break;
+            case OscState::Osc:
+                if (b == 0x07) {
+                    osc_state_ = OscState::Pass;
+                } else if (b == 0x1b) {
+                    osc_state_ = OscState::OscEsc;
+                }
+                break;
+            case OscState::OscEsc:
+                if (b == '\\') {
+                    osc_state_ = OscState::Pass;
+                } else if (b != 0x1b) {
+                    osc_state_ = OscState::Osc;
+                }
+                break;
+            }
+        }
+        return out;
+    }
+
+    std::wstring build_title() {
+        int clients = active_clients_.load();
+        unsigned long long reqs = total_requests_.load();
+        long long last = last_request_ms_.load();
+        long long age_s = last > 0 ? (now_ms() - last) / 1000 : -1;
+
+        std::string status;
+        if (clients > 0) {
+            status = "\xE2\x97\x8F \xE6\x8E\xA5\xE7\xB6\x9A\xE4\xB8\xAD"; // ● 接続中
+        } else if (age_s >= 0 && age_s < 5) {
+            status = "\xE2\x97\x90 \xE5\xBE\x85\xE6\xA9\x9F\xE4\xB8\xAD"; // ◐ 待機中
+        } else {
+            status = "\xE2\x97\x8B \xE6\x9C\xAA\xE6\x8E\xA5\xE7\xB6\x9A"; // ○ 未接続
+        }
+
+        std::ostringstream out;
+        out << "my_cmd shared terminal | MCP: " << status;
+        if (reqs > 0) {
+            out << " (" << reqs << " req";
+            if (age_s >= 0) {
+                out << ", last " << age_s << "s ago";
+            }
+            out << ")";
+        }
+        return utf8_to_wide(out.str());
+    }
+
+    void update_title() {
+        SetConsoleTitleW(build_title().c_str());
+    }
+
+    void wake_title() {
+        title_cv_.notify_all();
+    }
+
+    void title_loop() {
+        std::unique_lock<std::mutex> lock(title_mutex_);
+        while (!stopping_) {
+            update_title();
+            // Refresh on activity, but at least once a second so the
+            // "Xs ago" / idle->disconnected transition stays current.
+            title_cv_.wait_for(lock, std::chrono::milliseconds(1000));
+        }
+    }
+
     void ensure_ai_unlocked() {
         if (ai_locked_.load()) {
             throw std::runtime_error("AI input is locked by the terminal owner");
@@ -781,6 +1048,7 @@ private:
     void stop() {
         stopping_ = true;
         state_cv_.notify_all();
+        title_cv_.notify_all();
         if (raw_input_enabled_) {
             SetConsoleMode(stdin_, original_input_mode_);
         }
@@ -809,6 +1077,9 @@ private:
         if (pipe_thread_.joinable()) {
             pipe_thread_.detach();
         }
+        if (title_thread_.joinable()) {
+            title_thread_.join();
+        }
     }
 
     static void close_handle(HANDLE& handle) {
@@ -834,6 +1105,16 @@ private:
     PROCESS_INFORMATION process_info_{};
     std::atomic<bool> stopping_{false};
     std::atomic<bool> ai_locked_{false};
+    std::atomic<unsigned long long> run_seq_{0};
+
+    enum class OscState { Pass, Esc, Osc, OscEsc };
+    OscState osc_state_ = OscState::Pass;
+    std::atomic<int> active_clients_{0};
+    std::atomic<unsigned long long> total_requests_{0};
+    std::atomic<long long> last_request_ms_{0};
+    std::thread title_thread_;
+    std::mutex title_mutex_;
+    std::condition_variable title_cv_;
     std::mutex write_mutex_;
     std::mutex state_mutex_;
     std::condition_variable state_cv_;

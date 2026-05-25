@@ -20,7 +20,7 @@ function Invoke-Compile {
         [string] $Output
     )
 
-    & $cxx @common $Source "-o" $Output
+    & $cxx @common $Source "-o" $Output "-ladvapi32"
     if ($LASTEXITCODE -ne 0) {
         throw "Build failed: $Source"
     }
