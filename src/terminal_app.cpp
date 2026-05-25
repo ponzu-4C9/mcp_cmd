@@ -226,6 +226,14 @@ public:
         return combined;
     }
 
+    size_t scrollback_length() const {
+        size_t len = plain_tail_.size();
+        for (const auto& line : history_) {
+            len += line.size() + 1;
+        }
+        return len;
+    }
+
 private:
     enum class State { Normal, Esc, Csi, Osc, OscEsc };
 
@@ -838,6 +846,31 @@ private:
             ai_locked_ = locked;
             return mini_json::object({{"ai_locked", ai_locked_.load()}});
         }
+        if (method == "wait_for_new_text") {
+            std::string text = params.at("text").as_string_or("");
+            int timeout_ms = params.at("timeout_ms").as_int(30000);
+            return wait_for_new_text(text, timeout_ms);
+        }
+        if (method == "send_text_and_wait") {
+            ensure_ai_unlocked();
+            std::string text = params.at("text").as_string_or("");
+            std::string wait_for = params.at("wait_for").as_string_or("");
+            int timeout_ms = params.at("timeout_ms").as_int(30000);
+            return send_text_and_wait(text, wait_for, timeout_ms);
+        }
+        if (method == "run_command_raw") {
+            ensure_ai_unlocked();
+            std::string command = params.at("command").as_string_or("");
+            int timeout_ms = params.at("timeout_ms").as_int(30000);
+            return run_command_raw(command, timeout_ms);
+        }
+        if (method == "write_file_via_shell") {
+            ensure_ai_unlocked();
+            std::string path = params.at("path").as_string_or("");
+            std::string content = params.at("content").as_string_or("");
+            int timeout_ms = params.at("timeout_ms").as_int(30000);
+            return write_file_via_shell(path, content, timeout_ms);
+        }
         if (method == "resize") {
             int cols = params.at("cols").as_int(cols_);
             int rows = params.at("rows").as_int(rows_);
@@ -938,6 +971,222 @@ private:
             {"found", found},
             {"exit_code", exit_code},
             {"output", output},
+        });
+    }
+
+    Json wait_for_new_text(const std::string& needle, int timeout_ms) {
+        size_t baseline;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            baseline = screen_.scrollback_length();
+        }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        bool found = false;
+        while (!stopping_) {
+            std::string screen = screen_.screen_text();
+            std::string scrollback = screen_.scrollback_text(static_cast<size_t>(-1));
+            size_t search_start = baseline < scrollback.size() ? baseline : 0;
+            std::string new_region = scrollback.substr(search_start) + "\n" + screen;
+            if (new_region.find(needle) != std::string::npos) {
+                found = true;
+                break;
+            }
+            if (state_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                break;
+            }
+        }
+        return mini_json::object({
+            {"found", found},
+            {"screen", screen_.screen_text()},
+        });
+    }
+
+    Json send_text_and_wait(const std::string& text, const std::string& wait_for, int timeout_ms) {
+        size_t baseline;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            baseline = screen_.scrollback_length();
+        }
+        send_bytes(text);
+        if (wait_for.empty()) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            return mini_json::object({
+                {"found", true},
+                {"screen", screen_.screen_text()},
+            });
+        }
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        bool found = false;
+        while (!stopping_) {
+            std::string screen = screen_.screen_text();
+            std::string scrollback = screen_.scrollback_text(static_cast<size_t>(-1));
+            size_t search_start = baseline < scrollback.size() ? baseline : 0;
+            std::string new_region = scrollback.substr(search_start) + "\n" + screen;
+            if (new_region.find(wait_for) != std::string::npos) {
+                found = true;
+                break;
+            }
+            if (state_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                break;
+            }
+        }
+        return mini_json::object({
+            {"found", found},
+            {"screen", screen_.screen_text()},
+        });
+    }
+
+    Json run_command_raw(const std::string& command, int timeout_ms) {
+        unsigned long long id = ++run_seq_;
+        std::string tag = std::to_string(id);
+        const std::string begin_marker = "__MCB" + tag + "__";
+        const std::string done_marker = "__MCD" + tag + "__";
+        const size_t kAll = static_cast<size_t>(-1);
+
+        std::string line =
+            "echo '__MCB" + tag + "'" + "'__'; " + command +
+            "; echo '__MCD" + tag + "'" + "'__'$?'__'\n";
+        send_bytes(line);
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        bool found = false;
+        std::string output;
+        int exit_code = -1;
+        while (!stopping_) {
+            std::string full = screen_.scrollback_text(kAll);
+            size_t bpos = full.rfind(begin_marker);
+            if (bpos != std::string::npos) {
+                size_t line_end = full.find('\n', bpos + begin_marker.size());
+                size_t content_start =
+                    line_end == std::string::npos ? full.size() : line_end + 1;
+                size_t dpos = full.find(done_marker, content_start);
+                if (dpos != std::string::npos) {
+                    output = full.substr(content_start, dpos - content_start);
+                    while (!output.empty() &&
+                           (output.back() == '\n' || output.back() == '\r' ||
+                            output.back() == ' ')) {
+                        output.pop_back();
+                    }
+                    std::string digits;
+                    size_t exit_start = dpos + done_marker.size();
+                    for (size_t i = exit_start;
+                         i < full.size() && full[i] >= '0' && full[i] <= '9'; ++i) {
+                        digits.push_back(full[i]);
+                    }
+                    exit_code = digits.empty() ? -1 : std::atoi(digits.c_str());
+                    found = true;
+                    break;
+                }
+            }
+            if (state_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                std::string full2 = screen_.scrollback_text(kAll);
+                size_t bpos2 = full2.rfind(begin_marker);
+                if (bpos2 != std::string::npos) {
+                    size_t line_end = full2.find('\n', bpos2 + begin_marker.size());
+                    size_t content_start =
+                        line_end == std::string::npos ? full2.size() : line_end + 1;
+                    output = full2.substr(content_start);
+                    if (output.size() > 4000) {
+                        output = output.substr(output.size() - 4000);
+                    }
+                }
+                break;
+            }
+        }
+        return mini_json::object({
+            {"found", found},
+            {"exit_code", exit_code},
+            {"output", output},
+        });
+    }
+
+    static std::string base64_encode(const std::string& input) {
+        static const char table[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        out.reserve((input.size() + 2) / 3 * 4);
+        size_t i = 0;
+        while (i + 2 < input.size()) {
+            unsigned int n = (static_cast<unsigned char>(input[i]) << 16) |
+                             (static_cast<unsigned char>(input[i + 1]) << 8) |
+                             static_cast<unsigned char>(input[i + 2]);
+            out.push_back(table[(n >> 18) & 0x3f]);
+            out.push_back(table[(n >> 12) & 0x3f]);
+            out.push_back(table[(n >> 6) & 0x3f]);
+            out.push_back(table[n & 0x3f]);
+            i += 3;
+        }
+        if (i + 1 == input.size()) {
+            unsigned int n = static_cast<unsigned char>(input[i]) << 16;
+            out.push_back(table[(n >> 18) & 0x3f]);
+            out.push_back(table[(n >> 12) & 0x3f]);
+            out.push_back('=');
+            out.push_back('=');
+        } else if (i + 2 == input.size()) {
+            unsigned int n = (static_cast<unsigned char>(input[i]) << 16) |
+                             (static_cast<unsigned char>(input[i + 1]) << 8);
+            out.push_back(table[(n >> 18) & 0x3f]);
+            out.push_back(table[(n >> 12) & 0x3f]);
+            out.push_back(table[(n >> 6) & 0x3f]);
+            out.push_back('=');
+        }
+        return out;
+    }
+
+    static std::string shell_escape(const std::string& s) {
+        std::string out = "'";
+        for (char c : s) {
+            if (c == '\'') {
+                out += "'\\''";
+            } else {
+                out.push_back(c);
+            }
+        }
+        out.push_back('\'');
+        return out;
+    }
+
+    Json write_file_via_shell(const std::string& path, const std::string& content, int timeout_ms) {
+        std::string b64 = base64_encode(content);
+        unsigned long long id = ++run_seq_;
+        std::string tag = std::to_string(id);
+        const std::string done_marker = "__MCD" + tag + "__";
+        const size_t kAll = static_cast<size_t>(-1);
+
+        std::string cmd = "echo '" + b64 + "' | base64 -d > " + shell_escape(path) +
+            " && echo '__MCD" + tag + "'" + "'__0__'" +
+            " || echo '__MCD" + tag + "'" + "'__1__'\n";
+        send_bytes(cmd);
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> lock(state_mutex_);
+        bool found = false;
+        int exit_code = -1;
+        while (!stopping_) {
+            std::string full = screen_.scrollback_text(kAll);
+            size_t dpos = full.rfind(done_marker);
+            if (dpos != std::string::npos) {
+                std::string digits;
+                for (size_t i = dpos + done_marker.size();
+                     i < full.size() && full[i] >= '0' && full[i] <= '9'; ++i) {
+                    digits.push_back(full[i]);
+                }
+                exit_code = digits.empty() ? -1 : std::atoi(digits.c_str());
+                found = true;
+                break;
+            }
+            if (state_cv_.wait_until(lock, deadline) == std::cv_status::timeout) {
+                break;
+            }
+        }
+        return mini_json::object({
+            {"found", found},
+            {"exit_code", exit_code},
+            {"path", path},
+            {"bytes_written", static_cast<int>(content.size())},
         });
     }
 

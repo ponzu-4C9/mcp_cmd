@@ -441,6 +441,47 @@ Json tools_list_result() {
         input_schema({
             {"locked", schema_boolean("Whether AI input should be blocked.")},
         }, Json::array{Json("locked")})));
+    tools.push_back(tool_def(
+        "my_cmd_wait_for_new_text",
+        "Wait until NEW text appears on the my_cmd terminal after this call is made. "
+        "Unlike wait_for_text, this ignores text already on screen and only matches "
+        "output that arrives after invocation. Use this to reliably wait for a fresh "
+        "prompt after sending a command.",
+        input_schema({
+            {"text", schema_string("Text to wait for in new output.")},
+            {"timeout_ms", schema_integer("Timeout in milliseconds.", 30000)},
+        }, Json::array{Json("text")})));
+    tools.push_back(tool_def(
+        "my_cmd_send_text_and_wait",
+        "Send text to the terminal and wait for a response pattern in one round trip. "
+        "Combines send_text + wait_for_new_text: sends the text, then waits for "
+        "wait_for to appear in NEW output only (ignores pre-existing matches).",
+        input_schema({
+            {"text", schema_string("Text to send to the terminal.")},
+            {"wait_for", schema_string("Text pattern to wait for in new output (e.g. \"$ \" for a shell prompt).")},
+            {"timeout_ms", schema_integer("Timeout in milliseconds.", 30000)},
+        }, Json::array{Json("text"), Json("wait_for")})));
+    tools.push_back(tool_def(
+        "my_cmd_run_command_raw",
+        "Run a command in a non-PowerShell shell (bash, zsh, etc.) via the terminal "
+        "and return its output and exit code. Works like run_command but uses echo "
+        "and $? instead of Write-Output and $LASTEXITCODE, making it compatible with "
+        "SSH sessions into Linux/macOS. The command is sent with a trailing newline.",
+        input_schema({
+            {"command", schema_string("The command to run in the remote shell.")},
+            {"timeout_ms", schema_integer("Max time to wait for the command to finish.", 30000)},
+        }, Json::array{Json("command")})));
+    tools.push_back(tool_def(
+        "my_cmd_write_file_via_shell",
+        "Write a file on the remote system by piping base64-encoded content through "
+        "the shell. Works over SSH sessions without needing heredocs or escaping. "
+        "Requires base64 command on the remote system (available on Linux/macOS). "
+        "The content is sent as-is (binary safe).",
+        input_schema({
+            {"path", schema_string("File path on the remote system.")},
+            {"content", schema_string("File content to write.")},
+            {"timeout_ms", schema_integer("Timeout in milliseconds.", 30000)},
+        }, Json::array{Json("path"), Json("content")})));
     return mini_json::object({{"tools", Json(std::move(tools))}});
 }
 
@@ -471,6 +512,17 @@ std::string bridge_result_to_text(const Json& result) {
         out << result.at("output").as_string_or("");
         return out.str();
     }
+    if (result.contains("path") && result.contains("bytes_written")) {
+        std::ostringstream out;
+        bool found = result.at("found").as_bool(false);
+        int code = result.at("exit_code").as_int(-1);
+        if (!found) {
+            out << "[timed out waiting for write confirmation]\n";
+        }
+        out << "wrote " << result.at("bytes_written").as_int() << " bytes to "
+            << result.at("path").as_string_or("") << " (exit_code=" << code << ")";
+        return out.str();
+    }
     return mini_json::dump(result);
 }
 
@@ -490,6 +542,10 @@ Json call_tool(BridgeClient& bridge, const std::string& name, const Json& args) 
     else if (name == "my_cmd_send_key" || name == "terminal_send_key") method = "send_key";
     else if (name == "my_cmd_wait_for_text" || name == "terminal_wait_for_text") method = "wait_for_text";
     else if (name == "my_cmd_set_ai_lock" || name == "terminal_set_ai_lock") method = "set_ai_lock";
+    else if (name == "my_cmd_wait_for_new_text") method = "wait_for_new_text";
+    else if (name == "my_cmd_send_text_and_wait") method = "send_text_and_wait";
+    else if (name == "my_cmd_run_command_raw") method = "run_command_raw";
+    else if (name == "my_cmd_write_file_via_shell") method = "write_file_via_shell";
     else throw std::runtime_error("unknown tool");
 
     Json result = bridge.call(method, args);
